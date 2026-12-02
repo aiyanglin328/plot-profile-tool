@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>线强度工作台</title>
+  <link rel="stylesheet" href="assets/workbench.css">
+  <script defer src="assets/pptxgen.bundle.js"></script>
+  <script defer src="assets/geotiff-3.0.5.js"></script>
+  <script defer src="assets/tiff.js"></script>
+  <script defer src="assets/powerpoint.js"></script>
+  <script defer src="assets/preview.js"></script>
+  <script defer src="assets/workbench.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="product">
+      <span class="product-icon" aria-hidden="true">∿</span>
+      <div><h1>线强度工作台</h1><p>图像线剖面分析</p></div>
+    </div>
+    <div class="actions">
+      <button id="example" type="button">打开示例</button>
+      <button id="preview" type="button" disabled>预览 PPT</button>
+      <button id="export" class="primary" type="button" disabled>导出 PowerPoint</button>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar" aria-label="图像管理">
+      <div class="sidebar-title"><h2>图像</h2><span id="count">0 张</span></div>
+      <label class="upload" id="drop">
+        <input type="file" id="files" accept=".png,.jpg,.jpeg,.bmp,.webp,.tif,.tiff" multiple>
+        <span class="plus" aria-hidden="true">+</span>
+        <strong>导入或拖入图片</strong>
+        <small>PNG / JPG / BMP / WebP / TIFF</small>
+      </label>
+      <ul id="images" class="images"></ul>
+      <section class="settings">
+        <h2>取样设置</h2>
+        <label class="check"><input id="sync" type="checkbox" checked><span>跨图同步区域和采样线</span></label>
+        <p>同一视野的异尺寸图按宽高比例同步。</p>
+        <label class="check"><input id="common" type="checkbox" checked><span>网页曲线使用同一强度范围</span></label>
+      </section>
+      <section class="settings">
+        <h2>PPT 导出样式</h2>
+        <label class="check"><input id="export-panels" type="checkbox" checked><span>原图与单条曲线</span></label>
+        <label class="check"><input id="export-comparison" type="checkbox"><span>归一化对比图</span></label>
+        <p id="export-style-required" hidden>请至少勾选一种导出样式。</p>
+        <p id="distance-reference" hidden></p>
+        <div id="pixel-size-setting" hidden>
+          <label for="pixel-size">像素尺寸（µm/px）</label>
+          <input id="pixel-size" type="number" min="0" step="any" placeholder="留空则使用 px">
+        </div>
+      </section>
+    </aside>
+
+    <main>
+      <section id="empty" class="empty">
+        <div class="empty-icon" aria-hidden="true">∿</div>
+        <h2>导入图片，开始线剖面分析</h2>
+        <p>在原图选取一个区域，在放大图上画线，即可查看沿线的像素强度。</p>
+        <button class="primary" id="choose-empty">选择图片</button>
+      </section>
+      <div id="editor" hidden>
+        <div class="editor-head">
+          <div><h2 id="active-name"></h2><p id="active-size"></p></div>
+          <button id="reset" type="button">清除选区</button>
+        </div>
+        <div class="panels">
+          <section class="card">
+            <div class="card-head">
+              <div class="card-heading">
+                <h3>原图与选区</h3>
+                <div class="view-tools" role="group" aria-label="原图缩放">
+                  <button id="zoom-out" type="button" aria-label="缩小原图">−</button>
+                  <button id="zoom-reset" type="button" title="重置原图缩放" aria-label="重置原图缩放">100%</button>
+                  <button id="zoom-in" type="button" aria-label="放大原图">+</button>
+                  <button id="pan" type="button" aria-pressed="false" title="开启后可拖动平移，关闭后可框选">平移</button>
+                </div>
+              </div>
+              <p>拖动框选或调整手柄，Shift 锁定正方形，方向键移动 1 px</p>
+            </div>
+            <div class="stage original">
+              <canvas id="original" tabindex="0" aria-label="在原图上拖动框选区域，按方向键移动一个像素"></canvas>
+            </div>
+            <div class="card-foot" id="roi-info"></div>
+          </section>
+          <section class="card">
+            <div class="card-head">
+              <div class="card-heading">
+                <h3>局部放大与采样线</h3>
+                <div class="view-tools" role="group" aria-label="局部图缩放">
+                  <button id="detail-out" type="button" aria-label="缩小局部图" disabled>−</button>
+                  <button id="detail-reset" type="button" aria-label="重置局部图缩放" disabled>100%</button>
+                  <button id="detail-in" type="button" aria-label="放大局部图" disabled>+</button>
+                  <button id="detail-pan" type="button" aria-pressed="false" title="开启后可拖动局部图" disabled>平移</button>
+                </div>
+              </div>
+              <p>滚轮继续放大，空白处画线，拖线身或端点调整</p>
+            </div>
+            <div class="stage zoom">
+              <p id="zoom-empty" class="stage-message">请先在原图上拖出选区</p>
+              <canvas id="zoom" aria-label="在放大图上绘制或调整采样线"></canvas>
+            </div>
+            <div class="card-foot zoom-footer"><span id="zoom-coordinates"></span><span id="line-info"></span></div>
+          </section>
+        </div>
+        <div class="results-head"><h2>强度曲线</h2><button id="csv" type="button" disabled>导出 CSV</button></div>
+        <div id="results" class="results"></div>
+      </div>
+      <p id="notice" class="notice" role="status" aria-live="polite"></p>
+    </main>
+  </div>
+  <dialog id="preview-dialog" class="preview-dialog" aria-labelledby="preview-title">
+    <div class="preview-head">
+      <h2 id="preview-title">PPT 预览</h2>
+      <form method="dialog"><button autofocus>关闭</button></form>
+    </div>
+    <canvas id="preview-slide" width="1280" height="720" role="img" aria-label="当前幻灯片版式"></canvas>
+    <div class="preview-foot">
+      <p id="preview-caption">文字排版可能与 PowerPoint 略有差异。</p>
+      <nav aria-label="预览翻页">
+        <button id="preview-previous" type="button">上一页</button>
+        <span id="preview-page" aria-live="polite"></span>
+        <button id="preview-next" type="button">下一页</button>
+      </nav>
+    </div>
+  </dialog>
+</body>
+</html>
