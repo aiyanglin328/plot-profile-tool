@@ -11,6 +11,7 @@ let exporting = false;
 let nextColor = 0;
 let previewState = null;
 let syncedSelection = null;
+let displayCache = null;
 
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const getContext = canvas => canvas.getContext("2d");
@@ -66,7 +67,7 @@ function newCanvas(width, height) {
 }
 
 function addImage(name, decoded, sourceSelection) {
-  const { source, intensities = null, format = "", fileName = name } = decoded;
+  const { source, intensities = null, format = "", fileName = name, rasterFile = null } = decoded;
   const factor = Math.min(1, 76 / Math.max(source.width, source.height));
   const thumb = newCanvas(Math.max(1, Math.round(source.width * factor)), Math.max(1, Math.round(source.height * factor)));
   getContext(thumb).drawImage(source, 0, 0, thumb.width, thumb.height);
@@ -74,7 +75,7 @@ function addImage(name, decoded, sourceSelection) {
   const selection = selectionForSource(template, source);
   const image = {
     name, fileName, source, thumb: thumb.toDataURL(), color: palette[nextColor++ % palette.length], selection,
-    intensities, format, profile: null, view: fullView(), detailView: fullView()
+    intensities, format, rasterFile, profile: null, view: fullView(), detailView: fullView()
   };
   image.profile = selection.line ? sample(image) : null;
   images.push(image);
@@ -89,6 +90,18 @@ function checkImageDimensions(width, height) {
   if (loadedPixels + width * height > 64_000_000) throw new Error("已达总像素上限，请先移除部分图像");
 }
 
+async function withBrowserImage(file, useImage) {
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    return useImage(image);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 async function readImage(file) {
   if (/\.tiff?$/i.test(file.name)) return readTiff(file);
   if (!/\.(png|jpe?g|bmp|webp)$/i.test(file.name)) throw new Error("支持 PNG、JPG、BMP、WebP、TIFF");
@@ -96,21 +109,15 @@ async function readImage(file) {
     const header = new Uint8Array(await file.slice(0, 25).arrayBuffer());
     if (header[0] === 137 && header[24] === 16) throw new Error("当前版本无法保留这张 PNG 的 16 位强度");
   }
-  const url = URL.createObjectURL(file);
-  try {
-    const image = new Image();
-    image.src = url;
-    await image.decode();
+  return withBrowserImage(file, image => {
     const width = image.naturalWidth;
     const height = image.naturalHeight;
     checkImageDimensions(width, height);
     const source = newCanvas(width, height);
     const ctx = source.getContext("2d", { willReadFrequently: true, alpha: false });
     ctx.drawImage(image, 0, 0);
-    return { source };
-  } finally {
-    URL.revokeObjectURL(url);
-  }
+    return { source, rasterFile: file };
+  });
 }
 
 async function importFiles(files) {
@@ -193,6 +200,7 @@ function openExample() {
 
 function selectImage(image) {
   active = image;
+  displayCache = null;
   firstPoint = null;
   drag = null;
   for (const { pan } of imageViews.values()) pan.setAttribute("aria-pressed", "false");
@@ -206,14 +214,27 @@ function removeImage(image) {
   else render();
 }
 
+function displaySource(image) {
+  if (!image.lut) return image.source;
+  if (displayCache?.image === image && displayCache.lut === image.lut) return displayCache.canvas;
+  const canvas = colorizedImage(image.source, image.lut);
+  if (image === active) displayCache = { image, lut: image.lut, canvas };
+  return canvas;
+}
+
+function pixelPoint(point, { width, height }) {
+  return {
+    x: clamp(point.x * width - .5, 0, width - 1),
+    y: clamp(point.y * height - .5, 0, height - 1)
+  };
+}
+
 function sample(image) {
   const { source, selection } = image;
   const { width, height } = source;
   const { a, b } = selection.line;
-  const startX = clamp(a.x * width - .5, 0, width - 1);
-  const startY = clamp(a.y * height - .5, 0, height - 1);
-  const endX = clamp(b.x * width - .5, 0, width - 1);
-  const endY = clamp(b.y * height - .5, 0, height - 1);
+  const { x: startX, y: startY } = pixelPoint(a, source);
+  const { x: endX, y: endY } = pixelPoint(b, source);
   const length = Math.hypot(endX - startX, endY - startY);
   if (length < .0001) return null;
   const left = Math.floor(Math.min(startX, endX));
@@ -272,10 +293,16 @@ function niceAxis(maximum) {
   return step * unit * 4;
 }
 
-function profileBounds(image) {
-  const comparable = ui.common.checked ? images : [image];
-  const minimum = comparable.reduce((min, item) => Math.min(min, item.profile?.minimum ?? 0), 0);
-  const peak = comparable.reduce((max, item) => Math.max(max, item.profile?.peak ?? 0), 0);
+function profileBounds(image, showFit, sharedRange) {
+  const comparable = sharedRange ? images : [image];
+  let minimum = 0;
+  let peak = 0;
+  for (const { profile } of comparable) {
+    if (!profile) continue;
+    const fit = showFit ? fwhmFit(profile) : null;
+    minimum = Math.min(minimum, profile.minimum, fit?.baseline ?? 0);
+    peak = Math.max(peak, profile.peak, fit ? fit.baseline + fit.amplitude : 0);
+  }
   const yMin = minimum < 0 ? -niceAxis(-minimum) : 0;
   const yMax = peak > 0 || yMin === 0 ? niceAxis(peak) : 0;
   return { yMin, yMax, xMax: niceAxis(image.profile.length) };
@@ -335,6 +362,45 @@ function paintMarker(ctx, a, b, width, height, color, handles = false) {
   }
 }
 
+function calibratedPixelSize() {
+  const input = ui["pixel-size"];
+  if (input.validity.badInput) return NaN;
+  if (!input.value) return null;
+  const size = input.valueAsNumber;
+  return Number.isFinite(size) && size > 0 ? size : NaN;
+}
+
+function imageScaleBar(image, visiblePixels) {
+  if (image !== images[0] || !ui["scale-bar"].checked) return null;
+  return scaleBar(visiblePixels, calibratedPixelSize());
+}
+
+function paintScaleBar(ctx, bar, width, height) {
+  if (!bar || width < 35 || height < 25) return;
+  const right = width - 10;
+  const left = right - bar.fraction * width;
+  const y = height - 10;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(left, y);
+  ctx.lineTo(right, y);
+  ctx.strokeStyle = "#172432";
+  ctx.lineWidth = 6;
+  ctx.stroke();
+  ctx.strokeStyle = "#fff";
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.font = "bold 12px Microsoft YaHei UI, sans-serif";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "bottom";
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = "#172432";
+  ctx.strokeText(bar.label, right, y - 5, width - 20);
+  ctx.fillStyle = "#fff";
+  ctx.fillText(bar.label, right, y - 5, width - 20);
+  ctx.restore();
+}
+
 function paintStage(canvas, zoom, selection = active.selection) {
   const { source, color } = active;
   const view = canvasView(canvas);
@@ -352,8 +418,7 @@ function paintStage(canvas, zoom, selection = active.selection) {
   ctx.setTransform(canvas.width / width, 0, 0, canvas.height / height, 0, 0);
   ctx.clearRect(0, 0, width, height);
   ctx.imageSmoothingEnabled = !zoom && active.view.scale === 1;
-  ctx.drawImage(source, area.x * source.width, area.y * source.height, area.w * source.width, area.h * source.height, 0, 0, width, height);
-  const tracking = zoom && drag?.mode === "line" && !drag.lineTarget ? drag : null;
+  ctx.drawImage(displaySource(active), area.x * source.width, area.y * source.height, area.w * source.width, area.h * source.height, 0, 0, width, height);
   if (!zoom && selection.roi) {
     const roi = selection.roi;
     const origin = asLocal(roi, area);
@@ -373,50 +438,81 @@ function paintStage(canvas, zoom, selection = active.selection) {
       ctx.strokeRect(...box);
     }
   }
-  if (tracking?.moved) paintMarker(ctx, asLocal(tracking.start, view), asLocal(tracking.end, view), width, height, color);
-  else if (zoom && firstPoint) {
-    paintMarker(ctx, asLocal(firstPoint, view), tracking ? asLocal(tracking.end, view) : null, width, height, color);
-  }
-  else if (selection.line) {
+  if (zoom && firstPoint && drag?.mode !== "line") {
+    paintMarker(ctx, asLocal(inRoi(firstPoint), area), null, width, height, color);
+  } else if (selection.line) {
     const { a, b } = selection.line;
     paintMarker(ctx, asLocal(a, area), asLocal(b, area), width, height, color, zoom);
   }
+  if (!zoom) paintScaleBar(ctx, imageScaleBar(active, area.w * source.width), width, height);
+}
+
+function lineInfo(line, roi) {
+  if (firstPoint && !drag?.moved) {
+    const { x, y } = pixelPoint(inRoi(firstPoint), active.source);
+    return `起点 (${x.toFixed(2)}, ${y.toFixed(2)}) px · 请单击终点`;
+  }
+  if (!line) return roi ? "等待绘制采样线" : "";
+  const a = pixelPoint(line.a, active.source);
+  const b = pixelPoint(line.b, active.source);
+  const coordinate = ({ x, y }) => `(${x.toFixed(2)}, ${y.toFixed(2)})`;
+  const length = Math.hypot(b.x - a.x, b.y - a.y);
+  const count = !drag?.moved && active.profile ? ` · ${active.profile.points.length} 个采样点` : "";
+  return `起点 ${coordinate(a)} → 终点 ${coordinate(b)} px · 长度 ${length.toFixed(2)} px${count}`;
 }
 
 function drawStages() {
   if (!active) return;
   let selection = active.selection;
   if (drag?.moved && drag.mode !== "pan") {
-    if (drag.canvas === ui.original) selection = draggedSelection(drag, drag.end, drag.square);
-    else if (drag.lineTarget) selection = { ...selection, line: draggedLine(drag, drag.end) };
+    if (drag.canvas === ui.original) selection = draggedSelection(drag, drag.end, drag.shift);
+    else selection = { ...selection, line: draggedLine(drag, drag.end, drag.shift) };
   }
   const roi = selection.roi;
   ui.zoom.hidden = !roi;
   ui["zoom-empty"].hidden = Boolean(roi);
   ui["roi-info"].textContent = roi ? roiLabels(active, roi).join(", ") + " px" : "拖动鼠标绘制矩形选区";
   ui["zoom-coordinates"].textContent = roi ? roiLabels(active, roi).join(", ") : "";
+  ui["line-info"].textContent = lineInfo(selection.line, roi);
   paintStage(ui.original, false, selection);
   if (roi) paintStage(ui.zoom, true, selection);
 }
 
 const tick = value => Number(value.toPrecision(4)).toString();
 
-function drawChart(canvas, image) {
+function drawChart(canvas, image, { showFit, sharedRange, pixelSize }) {
   const width = 360;
-  const height = 168;
+  const height = showFit ? 189 : 168;
   canvas.width = width * 2;
   canvas.height = height * 2;
   const ctx = getContext(canvas);
   ctx.scale(2, 2);
-  const { xMax, yMin, yMax } = profileBounds(image);
+  const { xMax, yMin, yMax } = profileBounds(image, showFit, sharedRange);
   const left = 44;
-  const top = 32;
+  const top = showFit ? 50 : 32;
   const plotW = width - 62;
   const plotH = 94;
   const bottom = top + plotH;
   ctx.font = "11px Microsoft YaHei UI, sans-serif";
   ctx.fillStyle = "#526573";
   ctx.fillText("强度", 3, 15);
+  const fit = showFit ? fwhmFit(image.profile) : null;
+  const fitColor = "#9d4525";
+  if (showFit) {
+    ctx.fillStyle = image.color;
+    ctx.fillText("● 采样点", left, 15);
+    if (fit) {
+      ctx.fillStyle = fitColor;
+      ctx.fillText("━ 高斯拟合", left + 65, 15);
+    }
+    ctx.fillStyle = "#526573";
+    const physical = pixelSize * (fit?.fwhm ?? 0);
+    const calibrated = physical > 0 && Number.isFinite(physical) ? `（${tick(physical)} µm）` : "";
+    const summary = fit
+      ? `FWHM ${tick(fit.fwhm)} px${calibrated}  ·  R² ${fit.rSquared.toFixed(3)}`
+      : "FWHM 未计算 · 未获得完整且可靠的单峰拟合";
+    ctx.fillText(summary, left, 33);
+  }
   ctx.textAlign = "right";
   for (let i = 0; i <= 4; i++) {
     const y = bottom - plotH * i / 4;
@@ -430,17 +526,54 @@ function drawChart(canvas, image) {
   ctx.textAlign = "center";
   for (let i = 0; i <= 4; i++) ctx.fillText(tick(xMax * i / 4), left + plotW * i / 4, bottom + 16);
   ctx.fillText("距离（px）", left + plotW / 2, height - 5);
+  const xPosition = distance => left + distance / xMax * plotW;
+  const yPosition = value => bottom - (value - yMin) / (yMax - yMin) * plotH;
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(left - 2, top - 2, plotW + 4, plotH + 4);
+  ctx.clip();
+  if (showFit) {
+    ctx.fillStyle = image.color;
+    ctx.beginPath();
+    for (const { distance, value } of image.profile.points) {
+      const x = xPosition(distance);
+      const y = yPosition(value);
+      ctx.moveTo(x + 1.45, y);
+      ctx.arc(x, y, 1.45, 0, 2 * Math.PI);
+    }
+    ctx.fill();
+    if (fit) {
+      ctx.strokeStyle = fitColor;
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.moveTo(left, yPosition(gaussianValue(fit, 0)));
+      for (let index = 1; index <= plotW * 2; index++) {
+        const distance = image.profile.length * index / (plotW * 2);
+        ctx.lineTo(xPosition(distance), yPosition(gaussianValue(fit, distance)));
+      }
+      ctx.stroke();
+      const half = yPosition(fit.baseline + fit.amplitude / 2);
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(xPosition(fit.center - fit.fwhm / 2), half);
+      ctx.lineTo(xPosition(fit.center + fit.fwhm / 2), half);
+      ctx.stroke();
+    }
+    ctx.restore();
+    return;
+  }
   ctx.strokeStyle = image.color;
   ctx.lineWidth = 2;
   ctx.lineJoin = "round";
   ctx.beginPath();
   image.profile.points.forEach(({ distance, value }, index) => {
-    const x = left + distance / xMax * plotW;
-    const y = bottom - (value - yMin) / (yMax - yMin) * plotH;
+    const x = xPosition(distance);
+    const y = yPosition(value);
     if (index === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   });
   ctx.stroke();
+  ctx.restore();
 }
 
 function renderImages() {
@@ -483,7 +616,11 @@ function renderResults() {
     if (image.profile) {
       const canvas = document.createElement("canvas");
       canvas.setAttribute("aria-label", `${image.name} 的强度曲线`);
-      drawChart(canvas, image);
+      drawChart(canvas, image, {
+        showFit: ui["fit-fwhm"].checked,
+        sharedRange: ui.common.checked,
+        pixelSize: image === images[0] ? calibratedPixelSize() : null
+      });
       card.append(canvas);
     } else {
       const pending = document.createElement("p");
@@ -501,8 +638,11 @@ function renderControls() {
   const hasStyle = ui["export-panels"].checked || ui["export-comparison"].checked;
   ui.export.disabled = !hasProfile || !hasStyle || importing || exporting;
   ui.preview.disabled = ui.export.disabled;
+  ui["export-image"].disabled = !active || importing || ui["download-image"].disabled;
   ui.csv.disabled = !hasProfile;
   ui.files.disabled = importing;
+  ui["image-lut"].disabled = !active;
+  ui["image-lut"].value = active?.lut ?? "";
   ui.count.textContent = `${images.length} 张`;
   const reference = ui["export-comparison"].checked ? comparisonReference(sampled) : null;
   ui["distance-reference"].hidden = !reference;
@@ -555,9 +695,6 @@ function render() {
   ui["active-name"].textContent = active.name;
   ui["active-size"].textContent = `${width} × ${height} px` + (active.format ? ` · ${active.format}` : "");
   ui.reset.disabled = !roi;
-  ui["line-info"].textContent = active.profile
-    ? `${active.profile.length.toFixed(2)} px · ${active.profile.points.length} 个采样点 · 起点为圆点`
-    : (roi ? "等待绘制采样线" : "");
   for (const canvas of imageViews.keys()) renderViewControls(canvas);
   drawStages();
   renderResults();
@@ -689,7 +826,19 @@ function lineCursor(target) {
   return target === "body" ? "move" : (target ? "grab" : "");
 }
 
-function draggedLine(gesture, end) {
+function lockLine(anchor, end) {
+  const { width, height } = active.source;
+  const dx = (end.x - anchor.x) * width;
+  const dy = (end.y - anchor.y) * height;
+  return Math.abs(dx) >= Math.abs(dy) ? { x: end.x, y: anchor.y } : { x: anchor.x, y: end.y };
+}
+
+function draggedLine(gesture, end, shift) {
+  if (!gesture.lineTarget) {
+    const a = inRoi(gesture.start);
+    const b = inRoi(end);
+    return { a, b: shift ? lockLine(a, b) : b };
+  }
   const { roi, line } = active.selection;
   const a = asLocal(line.a, roi);
   const b = asLocal(line.b, roi);
@@ -701,9 +850,11 @@ function draggedLine(gesture, end) {
     return { a: inRoi({ x: a.x + x, y: a.y + y }), b: inRoi({ x: b.x + x, y: b.y + y }) };
   }
   const point = gesture.lineTarget === "a" ? a : b;
+  const anchor = gesture.lineTarget === "a" ? line.b : line.a;
+  const moved = inRoi({ x: clamp(point.x + dx, 0, 1), y: clamp(point.y + dy, 0, 1) });
   return {
     ...line,
-    [gesture.lineTarget]: inRoi({ x: clamp(point.x + dx, 0, 1), y: clamp(point.y + dy, 0, 1) })
+    [gesture.lineTarget]: shift ? lockLine(anchor, moved) : moved
   };
 }
 
@@ -730,19 +881,19 @@ function finishPointer(event) {
     let line;
     if (current.lineTarget) {
       if (!moved) return;
-      line = draggedLine(current, end);
+      line = draggedLine(current, end, event.shiftKey);
     } else {
       const start = moved ? current.start : firstPoint;
       if (!start) {
         firstPoint = end;
-        ui["line-info"].textContent = "已设定起点，请单击终点。";
         drawStages();
         return;
       }
-      line = { a: inRoi(start), b: inRoi(end) };
+      line = draggedLine({ start }, end, event.shiftKey);
     }
-    const { a, b } = line;
-    if (Math.hypot((a.x - b.x) * active.source.width, (a.y - b.y) * active.source.height) < .05) {
+    const a = pixelPoint(line.a, active.source);
+    const b = pixelPoint(line.b, active.source);
+    if (Math.hypot(a.x - b.x, a.y - b.y) < .05) {
       announce("请将起点和终点设在不同位置。", true);
       drawStages();
       return;
@@ -783,7 +934,7 @@ for (const canvas of [ui.original, ui.zoom]) {
     }
     drag = {
       canvas, start, end: start, clientX: event.clientX, clientY: event.clientY,
-      id: event.pointerId, moved: false, square: event.shiftKey, mode, handle, lineTarget, startView
+      id: event.pointerId, moved: false, shift: event.shiftKey, mode, handle, lineTarget, startView
     };
     canvas.setPointerCapture(event.pointerId);
   });
@@ -809,7 +960,7 @@ for (const canvas of [ui.original, ui.zoom]) {
     }
     drag.end = normalizedPointer(event, canvas);
     drag.moved ||= Math.hypot(event.clientX - drag.clientX, event.clientY - drag.clientY) > 4;
-    drag.square = event.shiftKey;
+    drag.shift = event.shiftKey;
     drawStages();
   });
   canvas.addEventListener("pointerup", finishPointer);
@@ -833,14 +984,14 @@ for (const canvas of [ui.original, ui.zoom]) {
   }, { passive: false });
 }
 
-function updateSquarePreview(event) {
-  if (event.key !== "Shift" || !["draw", "resize"].includes(drag?.mode) || drag.square === event.shiftKey) return;
-  drag.square = event.shiftKey;
+function updateShiftPreview(event) {
+  if (event.key !== "Shift" || !drag || drag.mode === "pan" || drag.shift === event.shiftKey) return;
+  drag.shift = event.shiftKey;
   drawStages();
 }
 
-window.addEventListener("keydown", updateSquarePreview);
-window.addEventListener("keyup", updateSquarePreview);
+window.addEventListener("keydown", updateShiftPreview);
+window.addEventListener("keyup", updateShiftPreview);
 window.addEventListener("keydown", event => {
   const offset = arrowOffsets[event.key];
   if (!offset || !active?.selection.roi || drag || event.defaultPrevented || ui["preview-dialog"].open
@@ -910,10 +1061,25 @@ ui.sync.addEventListener("change", () => {
   }
 });
 ui.common.addEventListener("change", renderResults);
+ui["fit-fwhm"].addEventListener("change", renderResults);
+ui["scale-bar"].addEventListener("change", drawStages);
+ui["pixel-size"].addEventListener("input", () => {
+  ui["calibration-error"].hidden = !Number.isNaN(calibratedPixelSize());
+  if (active) {
+    drawStages();
+    if (ui["fit-fwhm"].checked) renderResults();
+  }
+});
+ui["image-lut"].addEventListener("change", () => {
+  if (!active) return;
+  active.lut = ui["image-lut"].value;
+  displayCache = null;
+  drawStages();
+});
 ui.csv.addEventListener("click", saveCsv);
 function renderPptSettings() {
   const comparison = ui["export-comparison"].checked;
-  ui["pixel-size-setting"].hidden = !comparison;
+  ui["comparison-fwhm-setting"].hidden = !comparison;
   ui["export-style-required"].hidden = ui["export-panels"].checked || comparison;
   renderControls();
 }
@@ -927,26 +1093,38 @@ function pptOptions() {
   if (!panels && !comparison) return null;
   const style = comparison ? (panels ? "both" : "comparison") : "panels";
   const input = ui["pixel-size"];
-  const pixelSize = comparison && input.value ? input.valueAsNumber : null;
-  if (comparison && (input.validity.badInput || (pixelSize !== null && (!Number.isFinite(pixelSize) || pixelSize <= 0)))) {
+  const pixelSize = calibratedPixelSize();
+  if ((comparison || (panels && (ui["scale-bar"].checked || ui["fit-fwhm"].checked))) && Number.isNaN(pixelSize)) {
     announce("像素尺寸请填入大于 0 的数值，也可以留空使用像素距离。", true);
     input.focus();
     return null;
   }
-  return { style, pixelSize };
+  return { style, pixelSize, comparisonFwhm: comparison && ui["comparison-fwhm"].checked };
 }
 
-function pptItems() {
+function pptItems({ style, pixelSize }) {
   const shown = new Set();
   const sampled = images.filter(image => image.profile);
   const reference = comparisonReference(sampled);
   return sampled.map(image => {
+    let presentation;
+    if (style !== "comparison") {
+      const fitChart = ui["fit-fwhm"].checked ? newCanvas(1, 1) : null;
+      if (fitChart) drawChart(fitChart, image, {
+        showFit: true,
+        sharedRange: false,
+        pixelSize: image === images[0] ? pixelSize : null
+      });
+      presentation = {
+        display: displaySource(image), fitChart, bar: imageScaleBar(image, image.source.width)
+      };
+    }
     const coordinates = roiLabels(image);
     const length = image.profile.length.toFixed(2);
     const key = [...coordinates, length].join(",");
     const annotation = shown.has(key) ? null : { coordinates, length, heading: shown.size === 0 };
     shown.add(key);
-    return { ...image, annotation, comparisonLength: reference?.profile.length, distanceReference: reference?.fileName };
+    return { ...image, presentation, annotation, comparisonLength: reference?.profile.length, distanceReference: reference?.fileName };
   });
 }
 
@@ -960,6 +1138,8 @@ function comparisonReference(sampled) {
 function showPreviewPage() {
   const { items, options, page, pageCount, imagePages } = previewState;
   renderPptPreview(ui["preview-slide"], items, options, page, imagePages);
+  ui["preview-fwhm-setting"].hidden = page < imagePages;
+  ui["preview-fwhm"].checked = options.comparisonFwhm;
   ui["preview-page"].textContent = `${page + 1} / ${pageCount}`;
   const previous = ui["preview-previous"];
   const next = ui["preview-next"];
@@ -986,11 +1166,11 @@ function changePreviewPage(offset) {
 ui.preview.addEventListener("click", () => {
   const options = pptOptions();
   if (!options) return;
-  const items = pptItems();
-  const imagePages = options.style === "comparison" ? 0 : Math.ceil(items.length / imagesPerPptSlide);
-  const pageCount = imagePages + (options.style === "panels" ? 0 : 1);
-  previewState = { items, options, page: 0, pageCount, imagePages };
   try {
+    const items = pptItems(options);
+    const imagePages = options.style === "comparison" ? 0 : Math.ceil(items.length / imagesPerPptSlide);
+    const pageCount = imagePages + (options.style === "panels" ? 0 : 1);
+    previewState = { items, options, page: 0, pageCount, imagePages };
     showPreviewPage();
     ui["preview-dialog"].showModal();
     announce();
@@ -999,8 +1179,74 @@ ui.preview.addEventListener("click", () => {
     announce(`预览失败：${error.message}`, true);
   }
 });
+ui["export-image"].addEventListener("click", () => {
+  if (!active) return;
+  const { width, height } = active.source;
+  ui["image-export-source"].textContent = `${active.fileName} · ${width} × ${height} px`;
+  ui["image-export-depth"].hidden = !/^TIFF (16|32) 位/.test(active.format);
+  ui["image-export-status"].textContent = "";
+  ui["image-export-status"].classList.remove("error");
+  ui["image-export-dialog"].showModal();
+});
+
+async function imageExportCanvas(image, format) {
+  if (!image.rasterFile) return image.source;
+  const { width, height } = image.source;
+  return withBrowserImage(image.rasterFile, original => {
+    const canvas = newCanvas(width, height);
+    const ctx = getContext(canvas);
+    if (format === "jpeg") {
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, width, height);
+    }
+    ctx.drawImage(original, 0, 0);
+    return canvas;
+  });
+}
+
+ui["image-export-form"].addEventListener("submit", async event => {
+  event.preventDefault();
+  const image = active;
+  const dialog = ui["image-export-dialog"];
+  const button = ui["download-image"];
+  if (!image || !dialog.open || button.disabled) return;
+  const format = ui["image-export-format"].value;
+  const status = ui["image-export-status"];
+  const fileName = `${image.name || "图像"}.${format === "jpeg" ? "jpg" : format}`;
+  const mime = `image/${format}`;
+  button.disabled = true;
+  renderControls();
+  status.classList.remove("error");
+  status.textContent = "正在转换图片…";
+  try {
+    const canvas = await imageExportCanvas(image, format);
+    const blob = await new Promise(resolve => canvas.toBlob(resolve, mime, .95));
+    if (!dialog.open) return;
+    if (!blob || blob.type !== mime) throw new Error("浏览器无法生成所选图片格式。");
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = fileName;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    status.textContent = `已生成 ${fileName}`;
+  } catch (error) {
+    status.classList.add("error");
+    status.textContent = `图片导出失败：${error.message}`;
+  } finally {
+    button.disabled = false;
+    renderControls();
+  }
+});
 ui["preview-previous"].addEventListener("click", () => changePreviewPage(-1));
 ui["preview-next"].addEventListener("click", () => changePreviewPage(1));
+ui["preview-fwhm"].addEventListener("change", () => {
+  if (!previewState || previewState.page < previewState.imagePages) return;
+  const checked = ui["preview-fwhm"].checked;
+  ui["comparison-fwhm"].checked = checked;
+  previewState.options.comparisonFwhm = checked;
+  showPreviewPage();
+});
 ui["preview-dialog"].addEventListener("keydown", event => {
   if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
     event.preventDefault();
@@ -1016,7 +1262,7 @@ ui.export.addEventListener("click", async () => {
   renderControls();
   announce("正在生成 PowerPoint…");
   try {
-    const items = pptItems();
+    const items = pptItems(options);
     const skipped = images.length - items.length;
     await exportPowerPoint(items, options);
     announce(`已生成 PowerPoint，包含 ${items.length} 张图像。` + (skipped ? `尚未绘制采样线的 ${skipped} 张图像未导出。` : ""));

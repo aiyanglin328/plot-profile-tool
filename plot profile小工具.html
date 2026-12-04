@@ -10,6 +10,7 @@
   <script defer src="assets/tiff.js"></script>
   <script defer src="assets/powerpoint.js"></script>
   <script defer src="assets/preview.js"></script>
+  <script defer src="assets/profile-tools.js"></script>
   <script defer src="assets/workbench.js"></script>
 </head>
 <body>
@@ -21,6 +22,7 @@
     <div class="actions">
       <button id="example" type="button">打开示例</button>
       <button id="preview" type="button" disabled>预览 PPT</button>
+      <button id="export-image" type="button" disabled>导出图片</button>
       <button id="export" class="primary" type="button" disabled>导出 PowerPoint</button>
     </div>
   </header>
@@ -40,17 +42,39 @@
         <label class="check"><input id="sync" type="checkbox" checked><span>跨图同步区域和采样线</span></label>
         <p>同一视野的异尺寸图按宽高比例同步。</p>
         <label class="check"><input id="common" type="checkbox" checked><span>网页曲线使用同一强度范围</span></label>
+        <label class="check"><input id="fit-fwhm" type="checkbox"><span>高斯拟合与半高全宽（FWHM）</span></label>
+      </section>
+      <section class="settings">
+        <h2>图像显示</h2>
+        <label class="check"><input id="scale-bar" type="checkbox" checked><span>仅在第一张原图显示比例尺</span></label>
+        <label class="field" for="pixel-size">像素尺寸（µm/px）
+          <input id="pixel-size" type="number" min="0" step="any" placeholder="留空则使用 px">
+        </label>
+        <label class="field" for="image-lut">当前图像的伪彩（LUT）
+          <select id="image-lut" disabled>
+            <option value="">原始颜色</option>
+            <option value="grays">Grays</option>
+            <option value="fire">Fire</option>
+            <option value="ice">Ice</option>
+            <option value="spectrum">Spectrum</option>
+            <option value="red">Red</option>
+            <option value="green">Green</option>
+            <option value="blue">Blue</option>
+            <option value="cyan">Cyan</option>
+            <option value="cyan-hot">Cyan Hot</option>
+            <option value="magenta">Magenta</option>
+            <option value="yellow">Yellow</option>
+          </select>
+        </label>
+        <p id="calibration-error" hidden>像素尺寸须大于 0，或留空使用 px。</p>
       </section>
       <section class="settings">
         <h2>PPT 导出样式</h2>
         <label class="check"><input id="export-panels" type="checkbox" checked><span>原图与单条曲线</span></label>
         <label class="check"><input id="export-comparison" type="checkbox"><span>归一化对比图</span></label>
+        <label id="comparison-fwhm-setting" class="check check-suboption" hidden><input id="comparison-fwhm" type="checkbox"><span>在对比图显示半高全宽（FWHM）</span></label>
         <p id="export-style-required" hidden>请至少勾选一种导出样式。</p>
         <p id="distance-reference" hidden></p>
-        <div id="pixel-size-setting" hidden>
-          <label for="pixel-size">像素尺寸（µm/px）</label>
-          <input id="pixel-size" type="number" min="0" step="any" placeholder="留空则使用 px">
-        </div>
       </section>
     </aside>
 
@@ -96,7 +120,7 @@
                   <button id="detail-pan" type="button" aria-pressed="false" title="开启后可拖动局部图" disabled>平移</button>
                 </div>
               </div>
-              <p>滚轮继续放大，空白处画线，拖线身或端点调整</p>
+              <p>空白处画线，拖线身或端点调整，按住 Shift 锁定水平或垂直</p>
             </div>
             <div class="stage zoom">
               <p id="zoom-empty" class="stage-message">请先在原图上拖出选区</p>
@@ -118,13 +142,33 @@
     </div>
     <canvas id="preview-slide" width="1280" height="720" role="img" aria-label="当前幻灯片版式"></canvas>
     <div class="preview-foot">
-      <p id="preview-caption">文字排版可能与 PowerPoint 略有差异。</p>
+      <p>文字排版可能与 PowerPoint 略有差异。</p>
+      <label id="preview-fwhm-setting" class="check preview-check" hidden><input id="preview-fwhm" type="checkbox"><span>显示半高全宽（FWHM）</span></label>
       <nav aria-label="预览翻页">
         <button id="preview-previous" type="button">上一页</button>
         <span id="preview-page" aria-live="polite"></span>
         <button id="preview-next" type="button">下一页</button>
       </nav>
     </div>
+  </dialog>
+  <dialog id="image-export-dialog" class="preview-dialog image-export-dialog" aria-labelledby="image-export-title">
+    <div class="preview-head">
+      <h2 id="image-export-title">导出当前图片</h2>
+      <form method="dialog"><button>关闭</button></form>
+    </div>
+    <form id="image-export-form">
+      <p id="image-export-source"></p>
+      <p id="image-export-depth" hidden>此 TIFF 将按其 8 位显示图转换。</p>
+      <label class="field" for="image-export-format">图片格式
+        <select id="image-export-format" autofocus>
+          <option value="png">PNG</option>
+          <option value="jpeg">JPEG</option>
+          <option value="webp">WebP</option>
+        </select>
+      </label>
+      <p id="image-export-status" class="notice" role="status"></p>
+      <button id="download-image" class="primary" type="submit">下载图片</button>
+    </form>
   </dialog>
 </body>
 </html>

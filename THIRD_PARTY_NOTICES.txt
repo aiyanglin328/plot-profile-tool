@@ -1414,3 +1414,11 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+ImageJ lookup table sources
+
+Fire and Ice: ImageJ 1.x, LutLoader (NIH ImageJ public domain notice).
+https://imagej.net/ij/disclaimer.html
+https://imagej.net/ij/developer/source/ij/plugin/LutLoader.java.html
+Cyan Hot: ImageJ MBF LUT collection.
+https://imagej.net/ij/images/luts-mbf/Cyan%20Hot.lut

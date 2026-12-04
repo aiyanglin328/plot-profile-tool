@@ -44,7 +44,7 @@ function pptChart(pptx, slide, image, chart, color, name) {
 }
 
 function pptImagePanel(pptx, slide, image, box, pictureOptions) {
-  const { source, selection, annotation } = image;
+  const { source, selection, annotation, presentation } = image;
   const { a, b } = selection.line;
   const { roi } = selection;
   const color = image.color.slice(1).toUpperCase();
@@ -56,7 +56,7 @@ function pptImagePanel(pptx, slide, image, box, pictureOptions) {
   const original = pptFit({ x: box.x, y: box.y + .33, w: leftWidth, h: box.h - .33 }, aspect);
   const zoomHeight = 1.06;
   const zoomBox = pptFit({ x: rightX, y: box.y + .33, w: rightWidth * .45, h: zoomHeight }, aspect * roi.w / roi.h);
-  const picture = pictureOptions(source);
+  const picture = pictureOptions(presentation?.display ?? source);
   const name = image.name + " / ";
 
   slide.addImage({ ...original, ...picture, objectName: name + "原图" });
@@ -74,6 +74,22 @@ function pptImagePanel(pptx, slide, image, box, pictureOptions) {
     bold: true, color: "FFFFFF", outline: { color: "172432", size: .45 },
     fontSize: Math.min(15, 60 * titleHeight), fit: "shrink", objectName: name + "标题"
   });
+  if (presentation?.bar && original.w >= .4 && original.h >= .3) {
+    const { fraction, label } = presentation.bar;
+    const right = original.x + original.w - inset;
+    const y = original.y + original.h - inset;
+    const width = fraction * original.w;
+    for (const [color, weight] of [["172432", 3.5], ["FFFFFF", 1.8]]) {
+      slide.addShape(shapes.line, {
+        x: right - width, y, w: width, h: 0, line: { color, width: weight },
+        objectName: name + "比例尺线"
+      });
+    }
+    pptText(slide, label, { x: original.x + inset, y: y - .22, w: original.w - 2 * inset, h: .18 }, {
+      align: "right", bold: true, fontSize: 9, color: "FFFFFF", outline: { color: "172432", size: .55 },
+      fit: "shrink", objectName: name + "比例尺标注"
+    });
+  }
 
   const fullW = zoomBox.w / roi.w;
   const fullH = zoomBox.h / roi.h;
@@ -105,7 +121,16 @@ function pptImagePanel(pptx, slide, image, box, pictureOptions) {
     }, { fontSize: 8.5, color: "526573", fit: "shrink", objectName: name + "采样线长度" });
   }
   const chartY = box.y + .33 + zoomHeight + .10;
-  pptChart(pptx, slide, image, { x: rightX, y: chartY, w: rightWidth, h: box.y + box.h - chartY }, color, name);
+  const chartBox = { x: rightX, y: chartY, w: rightWidth, h: box.y + box.h - chartY };
+  if (presentation?.fitChart) {
+    const chart = presentation.fitChart;
+    slide.addImage({
+      ...pptFit(chartBox, chart.width / chart.height), ...pictureOptions(chart),
+      objectName: name + "强度散点与高斯拟合"
+    });
+  } else {
+    pptChart(pptx, slide, image, chartBox, color, name);
+  }
 }
 
 function addImageSlide(pptx, page, pictureOptions = source => ({ data: source.toDataURL("image/png") })) {
@@ -140,8 +165,62 @@ function normalizedIntensity(value, minimum, maximum) {
   return range === 0 ? 0 : clamp((value - minimum.value) / range, 0, 1);
 }
 
-function comparisonData(items, pixelSize) {
+function comparisonFitData(items, scale, unit, axisTitle) {
+  const data = [];
+  const scatterPairs = [];
+  const colors = [];
+  let xMax = 0;
+  let yMin = 0;
+  let yMax = 1;
+  function addSeries(name, distances, values, color, style) {
+    data.push({ name: `${name} / ${axisTitle}`, values: distances }, { name, values });
+    scatterPairs.push(style);
+    colors.push(color);
+  }
+  for (const { name, profile, comparisonLength = profile.length, color } of items) {
+    const length = comparisonLength * scale;
+    const toDistance = original => original / profile.length * length;
+    xMax = Math.max(xMax, length);
+    const { minimum, maximum } = profileExtrema(profile.points);
+    const fit = fwhmFit(profile);
+    const width = fit ? toDistance(fit.fwhm) : 0;
+    const label = width > 0 && Number.isFinite(width) ? `${tick(width)} ${unit}` : "无有效拟合";
+    addSeries(`${name} · FWHM ${label}`,
+      profile.points.map(point => toDistance(point.distance)),
+      profile.points.map(point => normalizedIntensity(point.value, minimum, maximum)), color, { markers: true });
+    if (!fit) continue;
+
+    const leftHalf = fit.center - fit.fwhm / 2;
+    const rightHalf = fit.center + fit.fwhm / 2;
+    const range = maximum.value - minimum.value;
+    const normalizeFit = value => (value - minimum.value) / range;
+    // Resolve peaks narrower than one step of the full-length drawing grid.
+    const distances = [...new Set([
+      leftHalf, rightHalf,
+      ...Array.from({ length: 241 }, (_, i) => profile.length * i / 240),
+      ...Array.from({ length: 81 }, (_, i) => clamp(fit.center + (i - 40) * fit.sigma / 8, 0, profile.length))
+    ])].sort((a, b) => a - b);
+    const values = distances.map(distance => normalizeFit(gaussianValue(fit, distance)));
+    yMin = Math.min(yMin, ...values);
+    yMax = Math.max(yMax, ...values);
+    addSeries(`${name} · 高斯拟合`, distances.map(toDistance), values, color, { markers: false });
+    const halfHeight = normalizeFit(fit.baseline + fit.amplitude / 2);
+    addSeries(`${name} · 半高宽标线`, [toDistance(leftHalf), toDistance(rightHalf)],
+      [halfHeight, halfHeight], color, { markers: false, dashed: true });
+  }
+  return {
+    data, scatterPairs, colors, axisTitle, xMax,
+    yMin: Math.floor((yMin + .001) * 4) / 4,
+    yMax: Math.ceil((yMax - .001) * 4) / 4
+  };
+}
+
+function comparisonData(items, pixelSize, comparisonFwhm = false) {
   // PowerPoint scatter series share the distance column produced by PptxGenJS.
+  const unit = pixelSize === null ? "px" : "µm";
+  const scale = pixelSize ?? 1;
+  const axisTitle = `Distance (${unit})`;
+  if (comparisonFwhm) return comparisonFitData(items, scale, unit, axisTitle);
   const profiles = items.map(({ name, profile, comparisonLength = profile.length }) => {
     const points = comparisonLength === profile.length ? profile.points : profile.points.map(point => ({
       value: point.value, distance: point.distance / profile.length * comparisonLength
@@ -156,9 +235,6 @@ function comparisonData(items, pixelSize) {
     ...longest.points.map(point => point.distance),
     ...profiles.flatMap(({ length, minimum, maximum }) => [length, minimum.distance, maximum.distance])
   ])].sort((a, b) => a - b);
-  const unit = pixelSize === null ? "px" : "µm";
-  const axisTitle = `Distance (${unit})`;
-  const scale = pixelSize ?? 1;
   const xValues = distances.map(distance => distance * scale);
   const xMax = xValues.at(-1);
   if (!Number.isFinite(xMax) || xMax / 4 <= 0) throw new Error("像素尺寸换算后的距离超出图表范围");
@@ -180,8 +256,9 @@ function comparisonData(items, pixelSize) {
 
 const distanceAxisDigits = majorUnit => Math.max(2, Math.ceil(-Math.log10(majorUnit)));
 
-function addComparisonSlide(pptx, items, pixelSize) {
-  const { data, axisTitle, xMax } = comparisonData(items, pixelSize);
+function addComparisonSlide(pptx, items, { pixelSize, comparisonFwhm }) {
+  const { data, axisTitle, xMax, scatterPairs, colors, yMin = 0, yMax = 1 } = comparisonData(items, pixelSize, comparisonFwhm);
+  if (!Number.isFinite(xMax) || xMax / 4 <= 0) throw new Error("像素尺寸换算后的距离超出图表范围");
   const ticks = pixelSize === null ? clamp(Math.round(xMax), 1, 4) : 4;
   const step = xMax / ticks;
   const digits = distanceAxisDigits(step);
@@ -190,22 +267,31 @@ function addComparisonSlide(pptx, items, pixelSize) {
   const legendFontSize = 13;
   const font = document.createElement("canvas").getContext("2d");
   font.font = `${legendFontSize}pt "${pptFont}", "Microsoft YaHei", sans-serif`;
-  const nameWidth = items.reduce((width, { name }) => Math.max(width, font.measureText(name).width * .75), 0);
+  const legendSeries = scatterPairs
+    ? data.filter((_, column) => column % 2 === 1 && scatterPairs[(column - 1) / 2].markers)
+    : data.slice(1);
+  const nameWidth = legendSeries.reduce((width, { name }) => Math.max(width, font.measureText(name).width * .75), 0);
   const legendLayout = { x: Math.max(.15, .95 - (nameWidth + 41) / (chartWidth * 72)), y: .045 };
   const slide = pptx.addSlide();
   pptText(slide, "归一化强度对比", { x: .43, y: .30, w: 12.46, h: .43 }, {
     fontSize: 25, bold: true, objectName: "幻灯片标题"
   });
+  if (comparisonFwhm) {
+    pptText(slide, "● 采样点     ━ 高斯拟合     ┄ 半高宽", { x: 7.8, y: .34, w: 4.75, h: .32 }, {
+      align: "right", fontSize: 12, color: "526573", objectName: "散点与拟合说明"
+    });
+  }
   slide.addChart(pptx.ChartType.scatter, data, {
     x: .62, y: 1.02, w: chartWidth, h: 5.96,
     objectName: "归一化强度对比图",
-    chartColors: items.map(image => image.color.slice(1).toUpperCase()),
-    showTitle: false, showLegend: items.length > 1, legendPos: "tr", legendOverlay: true, legendLayout,
+    chartColors: (colors ?? items.map(image => image.color)).map(color => color.slice(1).toUpperCase()),
+    scatterPairs,
+    showTitle: false, showLegend: items.length > 1 || comparisonFwhm, legendPos: "tr", legendOverlay: true, legendLayout,
     legendFontSize, legendFontFace: pptFont,
     showMarker: false, lineDataSymbol: "none", lineSmooth: false, lineSize: 2.5,
     displayBlanksAs: "gap",
     catAxisMinVal: 0, catAxisMaxVal: xMax, catAxisMajorUnit: step,
-    valAxisMinVal: 0, valAxisMaxVal: 1, valAxisMajorUnit: .5,
+    valAxisMinVal: yMin, valAxisMaxVal: yMax, valAxisMajorUnit: yMin < 0 || yMax > 1 ? .25 : .5,
     // The local bundle keeps explicit scatter-axis formats independent of worksheet cells.
     catAxes: [{ valAxisLabelFormatCode: distanceFormat }], valAxes: [{}],
     catAxisLineShow: true, valAxisLineShow: true, catAxisLineSize: 1.3, valAxisLineSize: 1.3,
@@ -220,17 +306,21 @@ function addComparisonSlide(pptx, items, pixelSize) {
   });
   const reference = items[0].distanceReference;
   const distanceNote = reference ? `针对已对齐的异尺寸图，距离换算到 ${reference} 的像素坐标系。` : "";
-  slide.addNotes("每条曲线独立进行最小–最大归一化，即（I − 最小值）/（最大值 − 最小值）。恒定曲线记为 0。各曲线使用同一距离采样网格，曲线在原采样线终点结束。" + distanceNote);
+  const plotNote = comparisonFwhm
+    ? "散点来自各图的原始采样点。同色实线为单峰高斯拟合，虚线连接两个半高点，FWHM 使用横轴的距离基准和单位。"
+    : "各曲线使用同一距离采样网格，曲线在原采样线终点结束。";
+  slide.addNotes("每条曲线独立进行最小–最大归一化，即（I − 最小值）/（最大值 − 最小值）。恒定曲线记为 0。" + plotNote + distanceNote);
 }
 
-async function exportPowerPoint(items, { style, pixelSize }) {
+async function exportPowerPoint(items, options) {
+  const { style } = options;
   const pptx = new PptxGenJS();
   pptx.layout = "LAYOUT_WIDE";
   pptx.title = "线强度分析";
   pptx.lang = "zh-CN";
   pptx.theme = { headFontFace: pptFont, bodyFontFace: pptFont, lang: "zh-CN" };
   if (style !== "comparison") addImageSlides(pptx, items);
-  if (style !== "panels") addComparisonSlide(pptx, items, pixelSize);
+  if (style !== "panels") addComparisonSlide(pptx, items, options);
   const fileName = style === "comparison" ? "归一化强度对比.pptx" : "线强度分析.pptx";
   await pptx.writeFile({ fileName });
 }
